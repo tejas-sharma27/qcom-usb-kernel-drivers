@@ -31,6 +31,7 @@ on:
       - 'src/windows/wdfserial/**'
       - 'src/windows/qdss/**'
       - 'build/**'
+      - '.github/actions/setup-wdk/**'
 
 permissions:
   contents: read
@@ -62,8 +63,9 @@ jobs:
           echo "Changed files:"
           echo "$CHANGED"
 
-          # Windows: any change under build/ or src/windows/
-          if echo "$CHANGED" | grep -qE '^(build/|src/windows/)'; then
+          # Windows: any change under build/ or src/windows/, plus the shared
+          # WDK setup action so that edits to it are validated before merge.
+          if echo "$CHANGED" | grep -qE '^(build/|src/windows/|\.github/actions/setup-wdk/)'; then
             echo "windows=true"  >> "$GITHUB_OUTPUT"
           else
             echo "windows=false" >> "$GITHUB_OUTPUT"
@@ -77,6 +79,7 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.run_windows == 'true'
     runs-on: windows-2022
+    timeout-minutes: 90
     permissions:
       contents: read
     strategy:
@@ -106,23 +109,7 @@ jobs:
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce  # v2
 
       - name: Install WDK
-        shell: pwsh
-        run: |
-          $wdkUrl       = "https://go.microsoft.com/fwlink/?linkid=2335869"
-          $wdkInstaller = "$env:TEMP\wdksetup.exe"
-          Write-Host "Downloading WDK..."
-          & curl.exe -L --retry 3 --retry-delay 5 -o $wdkInstaller $wdkUrl
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ((Get-Item $wdkInstaller).Length -lt 1MB) {
-            Write-Host "ERROR: WDK installer download appears corrupt." -ForegroundColor Red; exit 1
-          }
-          Write-Host "Installing WDK silently..."
-          $proc = Start-Process -FilePath $wdkInstaller -ArgumentList "/quiet /norestart" -PassThru -Wait
-          if ($proc.ExitCode -ne 0) {
-            Write-Host "ERROR: WDK installer exited with $($proc.ExitCode)" -ForegroundColor Red
-            exit $proc.ExitCode
-          }
-          Write-Host "WDK installed."
+        uses: ./.github/actions/setup-wdk
 
       - name: Run Code Analysis
         shell: pwsh

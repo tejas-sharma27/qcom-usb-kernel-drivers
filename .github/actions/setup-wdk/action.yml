@@ -1,0 +1,117 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+name: Set up Windows Driver Kit
+description: Install the pinned WDK from a cached offline installer layout
+
+# The WDK bootstrapper normally re-downloads every installer package from
+# Microsoft on each run. Instead we build an offline layout once, cache it,
+# and install from the cache on subsequent runs. The installation itself
+# still runs every time — only the download is cached.
+
+inputs:
+  warm-cache:
+    description: >
+      Populate a missing cache without installing the WDK, and do no work at
+      all when the cache already exists. Used by the cache-warming workflow.
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Restore WDK offline layout
+      id: wdk-cache
+      uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7  # v5.0.4
+      with:
+        path: ${{ runner.temp }}/qcom-wdk-layout
+        # Keyed on the pinned WDK version alone — unrelated edits to this
+        # action must not discard a multi-gigabyte cache. Keep this path in
+        # sync with the Get-Content call below (hashFiles is workspace-
+        # relative, GITHUB_ACTION_PATH is not).
+        key: ${{ runner.os }}-${{ runner.arch }}-wdk-layout-${{ hashFiles('.github/actions/setup-wdk/wdk-version.json') }}
+        # Nothing to restore when we are only checking whether to warm.
+        lookup-only: ${{ inputs.warm-cache }}
+
+    - name: Download WDK offline layout
+      if: steps.wdk-cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        WDK_LAYOUT_DIR: ${{ runner.temp }}/qcom-wdk-layout
+      run: |
+        $cfg = Get-Content -LiteralPath (Join-Path $env:GITHUB_ACTION_PATH 'wdk-version.json') -Raw |
+          ConvertFrom-Json
+        $layoutDir   = $env:WDK_LAYOUT_DIR
+        $bootstrapper = Join-Path $env:RUNNER_TEMP 'wdksetup-bootstrapper.exe'
+
+        Write-Host "Downloading WDK $($cfg.version) bootstrapper from Microsoft..."
+        & curl.exe --fail --location --retry 3 --retry-delay 5 --output $bootstrapper $cfg.url
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        $actual = (Get-FileHash -LiteralPath $bootstrapper).Hash
+        if ($actual -ne $cfg.sha256) {
+          throw "WDK bootstrapper SHA-256 mismatch. Expected $($cfg.sha256), got $actual."
+        }
+
+        New-Item -ItemType Directory -Path $layoutDir -Force | Out-Null
+        Write-Host 'Downloading WDK installer packages into the offline layout...'
+        $layout = Start-Process -FilePath $bootstrapper `
+          -ArgumentList "/quiet /norestart /layout `"$layoutDir`"" -PassThru -Wait
+        if ($layout.ExitCode -ne 0) {
+          throw "WDK layout creation failed with exit code $($layout.ExitCode)."
+        }
+
+        # Place the verified bootstrapper in the layout ourselves rather than
+        # assuming /layout copies it there under a predictable name. This also
+        # makes the integrity check below meaningful on a cache restore.
+        Copy-Item -LiteralPath $bootstrapper -Destination (Join-Path $layoutDir 'wdksetup.exe') -Force
+
+        $packages = @(Get-ChildItem -LiteralPath $layoutDir -Recurse -Include '*.msi', '*.cab' -File)
+        if ($packages.Count -eq 0) {
+          throw 'The WDK offline layout contains no installer packages.'
+        }
+        $sizeGb = [math]::Round(($packages | Measure-Object Length -Sum).Sum / 1GB, 2)
+        Write-Host "Offline layout ready: $($packages.Count) packages, $sizeGb GB."
+
+    # Saved before the install so a layout that downloaded cleanly is cached
+    # even if the installer itself fails.
+    - name: Save WDK offline layout
+      if: steps.wdk-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7  # v5.0.4
+      with:
+        path: ${{ runner.temp }}/qcom-wdk-layout
+        key: ${{ steps.wdk-cache.outputs.cache-primary-key }}
+
+    - name: Install WDK from offline layout
+      if: inputs.warm-cache != 'true'
+      shell: pwsh
+      env:
+        WDK_LAYOUT_DIR: ${{ runner.temp }}/qcom-wdk-layout
+        WDK_CACHE_HIT: ${{ steps.wdk-cache.outputs.cache-hit }}
+      run: |
+        $cfg = Get-Content -LiteralPath (Join-Path $env:GITHUB_ACTION_PATH 'wdk-version.json') -Raw |
+          ConvertFrom-Json
+        $layoutDir = $env:WDK_LAYOUT_DIR
+        $installer = Join-Path $layoutDir 'wdksetup.exe'
+
+        if ($env:WDK_CACHE_HIT -eq 'true') {
+          Write-Host 'Reusing WDK installer packages from the GitHub Actions cache.'
+        }
+
+        if (-not (Test-Path -LiteralPath $installer)) {
+          throw "WDK installer missing from the offline layout at $installer."
+        }
+        $actual = (Get-FileHash -LiteralPath $installer).Hash
+        if ($actual -ne $cfg.sha256) {
+          throw "Offline WDK installer SHA-256 mismatch. Expected $($cfg.sha256), got $actual."
+        }
+        if (-not (Get-ChildItem -LiteralPath $layoutDir -Recurse -Include '*.msi', '*.cab' -File |
+            Select-Object -First 1)) {
+          throw 'The WDK offline layout contains no installer packages.'
+        }
+
+        Write-Host "Installing WDK $($cfg.version) from the offline layout..."
+        $install = Start-Process -FilePath $installer -WorkingDirectory $layoutDir `
+          -ArgumentList '/quiet /norestart' -PassThru -Wait
+        if ($install.ExitCode -ne 0) {
+          throw "WDK installation failed with exit code $($install.ExitCode)."
+        }
+        Write-Host 'WDK installation complete.'

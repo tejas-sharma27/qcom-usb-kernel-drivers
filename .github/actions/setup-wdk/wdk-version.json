@@ -1,0 +1,14 @@
+{
+  "comment": [
+    "Pinned Windows Driver Kit release used by all Windows CI jobs.",
+    "The GitHub Actions cache key for the offline layout is derived from this",
+    "file, so editing anything here discards the cached layout and forces a",
+    "fresh download. Keep unrelated changes out of it.",
+    "",
+    "To move to a new WDK: update version/url/sha256 together. Obtain the",
+    "hash with 'Get-FileHash .\\wdksetup.exe' after downloading from url."
+  ],
+  "version": "10.0.26100.6584",
+  "url": "https://go.microsoft.com/fwlink/?linkid=2335869",
+  "sha256": "ed82c46bd98e0f1d07fd6e5075900e42aedc3fa5e68c06a8764b3dc5303cff1b"
+}

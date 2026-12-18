@@ -6,7 +6,9 @@
 version: 2
 updates:
   - package-ecosystem: "github-actions" # See documentation for possible values
-    directory: "/" # This points to .github/workflows
+    directories:
+      - "/" # This points to .github/workflows
+      - "/.github/actions/*" # Local composite actions pin their own deps
     schedule:
       interval: "daily"
 

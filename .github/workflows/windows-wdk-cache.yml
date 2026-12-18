@@ -1,0 +1,43 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+name: Windows WDK Cache
+
+# Populates the cached WDK offline layout so that PR builds never pay for the
+# download. Runs on the long-lived branches only: Actions cache entries are
+# readable from the branch that created them, that branch's PRs, and the
+# default branch — so warming here covers every PR build.
+#
+# The weekly run exists because unused cache entries are evicted after seven
+# days; an active repository refreshes the entry on every restore, this is
+# only insurance for quiet weeks.
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - '.github/actions/setup-wdk/**'
+      - '.github/workflows/windows-wdk-cache.yml'
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wdk-cache-${{ github.ref }}
+
+jobs:
+  warm-cache:
+    name: Warm WDK cache
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Warm WDK cache
+        uses: ./.github/actions/setup-wdk
+        with:
+          warm-cache: 'true'
