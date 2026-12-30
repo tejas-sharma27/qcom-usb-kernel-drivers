@@ -5,10 +5,17 @@
 setlocal enabledelayedexpansion
 
 set "SCRIPT_DIR=%~dp0"
+
+REM   --no_sign_required  skip signing entirely (output is unsigned)
+REM   --dryrun_sign       run the signing flow, sign nothing
+REM   --keylocker_sign    sign via DigiCert KeyLocker instead of the lab EVSS
 set "NO_SIGN=0"
+set "SIGN_BACKEND=evss"
 
 for %%A in (%*) do (
     if /i "%%A"=="--no_sign_required" set "NO_SIGN=1"
+    if /i "%%A"=="--dryrun_sign"      set "SIGN_BACKEND=dryrun"
+    if /i "%%A"=="--keylocker_sign"   set "SIGN_BACKEND=keylocker"
 )
 
 for %%A in (x64 arm64) do (
@@ -24,10 +31,16 @@ for %%A in (x64 arm64) do (
     )
     if !ERRORLEVEL! neq 0 exit /b !ERRORLEVEL!
 
-    REM Sign the installer
-    powershell -ExecutionPolicy Bypass -File "%SCRIPT_DIR%sign.ps1" -InputFrom "%SCRIPT_DIR%target\qcom_usb_kernel_drivers_%%A.exe"
-    if !ERRORLEVEL! neq 0 (
-        echo [WARN] Signing failed for %%A. The unsigned exe is still available.
+    REM Sign the installer. Fatal: an installer that was meant to be signed and
+    REM is not must never reach a release.
+    if "!NO_SIGN!"=="1" (
+        echo [INFO] --no_sign_required: skipping signing for %%A. Installer is UNSIGNED.
+    ) else (
+        powershell -ExecutionPolicy Bypass -File "%SCRIPT_DIR%sign.ps1" -InputFrom "%SCRIPT_DIR%target\qcom_usb_kernel_drivers_%%A.exe" -Backend !SIGN_BACKEND!
+        if !ERRORLEVEL! neq 0 (
+            echo [ERROR] Signing failed for %%A - aborting.
+            exit /b !ERRORLEVEL!
+        )
     )
 
     echo [DONE] %SCRIPT_DIR%target\qcom_usb_kernel_drivers_%%A.exe

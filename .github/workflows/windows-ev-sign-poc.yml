@@ -1,0 +1,293 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# ==============================================================================
+# POC: EV-sign Windows drivers on a GitHub-hosted runner
+# ==============================================================================
+#
+# WHAT THIS PROVES
+#   That the full Windows signing path - download the built drivers, select the
+#   files that need signing, sign them, package the CAB, sign the CAB - can run
+#   to completion on an ephemeral GitHub-hosted runner, with no self-hosted
+#   runner and no access to the Qualcomm network.
+#
+# WHY IT IS POSSIBLE AT ALL
+#   Cloud signing does not move the key. signtool hashes each file locally,
+#   sends only that hash to DigiCert KeyLocker, the HSM signs the hash, and the
+#   signature comes back and is embedded locally. The driver never leaves the
+#   runner; the private key never leaves the HSM. This is why it is permitted
+#   where shipping a .pfx is not.
+#
+# WHY THE CURRENT LAB SETUP CANNOT DO THIS
+#   Today the EV key lives on a physical USB hardware token plugged into the lab
+#   machine, and build/sign.ps1 reaches it through a daemon on localhost:3197
+#   plus an internal UNC share. A USB token cannot be attached to an ephemeral
+#   cloud VM under any configuration - there is no mechanism, not merely a
+#   policy against it. Moving to KeyLocker is a reissue of the same certificate
+#   with a new key generated inside the HSM; the token's key cannot be exported,
+#   by design.
+#
+# CURRENT STATE: the DigiCert credentials do not exist yet. Run this with
+#   backend=dryrun to exercise everything except the cryptography. Run it with
+#   backend=keylocker once the secrets below are provisioned; until then that
+#   path fails fast with a list of exactly what is missing.
+#
+# SCOPE: this covers the Qualcomm EV signature only. The Microsoft WHCP
+#   attestation signature is a separate, later step - see windows-ci-brief.md.
+#   Both are mandatory for a driver to load.
+# ==============================================================================
+
+name: Windows EV Sign POC
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Build workflow run ID to take the windows-drivers artifact from"
+        required: true
+        type: string
+      backend:
+        description: "Signing backend"
+        required: true
+        default: dryrun
+        type: choice
+        options:
+          - dryrun
+          - keylocker
+
+permissions: {}
+
+jobs:
+  ev-sign:
+    name: EV sign (${{ inputs.backend }})
+    runs-on: windows-2022
+
+    # The approval gate is part of what this POC is demonstrating, so it is on
+    # for both backends rather than only the credentialed one. If no reviewers
+    # are configured on the environment yet this is a no-op.
+    environment: release
+
+    permissions:
+      actions: read        # gh run download, to fetch the build artifact
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+
+      # ----------------------------------------------------------------------
+      # Input artifact
+      # ----------------------------------------------------------------------
+      # Deliberately downloaded, never rebuilt. build_drivers.ps1 runs
+      # `stampinf -d *`, which stamps the current date into every INF DriverVer,
+      # and inf2cat with /uselocaltime. A rebuild on a different day therefore
+      # produces different bytes, and a catalog signed over a rebuild would not
+      # match the drivers anyone tested. Signing must consume the exact files
+      # the build produced.
+      - name: Download drivers from the Build run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/target/drivers
+          gh run download "$RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name windows-drivers \
+            --dir build/target/drivers
+          echo "=== downloaded ==="
+          find build/target/drivers -type f | sort
+
+      - name: Confirm there is something to sign
+        shell: pwsh
+        run: |
+          $sys = Get-ChildItem build\target\drivers -Recurse -Filter *.sys
+          $cat = Get-ChildItem build\target\drivers -Recurse -Filter *.cat
+          Write-Host "Found $($sys.Count) .sys and $($cat.Count) .cat file(s)."
+          if ($sys.Count -eq 0 -or $cat.Count -eq 0) {
+            Write-Host "ERROR: run $env:SOURCE_RUN_ID did not contain a usable driver set." -ForegroundColor Red
+            exit 1
+          }
+        env:
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+
+      # ----------------------------------------------------------------------
+      # Credentials  <<< NOT YET PROVISIONED - THIS IS THE EMPTY SPACE >>>
+      # ----------------------------------------------------------------------
+      #
+      # Create these as repository secrets before using backend=keylocker:
+      #
+      #   SM_API_KEY                KeyLocker API key.
+      #   SM_CLIENT_CERT_P12_B64    Client-auth certificate (.p12), base64.
+      #                             GitHub secrets hold text, so the binary .p12
+      #                             is stored base64-encoded and decoded onto the
+      #                             runner at job time.
+      #   SM_CLIENT_CERT_PASSWORD   Password for that .p12.
+      #   SM_CODE_SIGNING_CERT_B64  Public EV certificate (.pem), base64. Not
+      #                             secret - stored this way only for symmetry.
+      #
+      # And these as repository variables:
+      #
+      #   SM_HOST                   e.g. https://clientauth.one.digicert.com
+      #   SM_KEYPAIR_ALIAS          Alias of the EV keypair inside KeyLocker.
+      #
+      # None of the above is the signing key. They authenticate a signing
+      # *request*, are individually revocable, and are scoped to this account.
+      # The key is generated inside DigiCert's HSM and has no export path. That
+      # distinction is the entire reason this is safe to automate.
+      - name: Check KeyLocker credentials are present
+        if: inputs.backend == 'keylocker'
+        shell: bash
+        env:
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_CLIENT_CERT_P12_B64: ${{ secrets.SM_CLIENT_CERT_P12_B64 }}
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
+          SM_CODE_SIGNING_CERT_B64: ${{ secrets.SM_CODE_SIGNING_CERT_B64 }}
+          SM_HOST: ${{ vars.SM_HOST }}
+          SM_KEYPAIR_ALIAS: ${{ vars.SM_KEYPAIR_ALIAS }}
+        run: |
+          set -uo pipefail
+          missing=0
+          for name in SM_API_KEY SM_CLIENT_CERT_P12_B64 SM_CLIENT_CERT_PASSWORD \
+                      SM_CODE_SIGNING_CERT_B64 SM_HOST SM_KEYPAIR_ALIAS; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::$name is not configured"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::DigiCert KeyLocker is not provisioned yet. See the comment above this step."
+            echo "::error::Re-run with backend=dryrun to exercise the rest of the path."
+            exit 1
+          fi
+          echo "All KeyLocker credentials are configured."
+
+      # pwsh rather than bash: these are binary writes to Windows paths, and
+      # Git Bash's path translation of RUNNER_TEMP ("D:\a\_temp") is a known
+      # source of silent breakage.
+      - name: Materialise credential files
+        if: inputs.backend == 'keylocker'
+        shell: pwsh
+        env:
+          SM_CLIENT_CERT_P12_B64: ${{ secrets.SM_CLIENT_CERT_P12_B64 }}
+          SM_CODE_SIGNING_CERT_B64: ${{ secrets.SM_CODE_SIGNING_CERT_B64 }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          # RUNNER_TEMP is wiped when the job ends, along with the whole VM.
+          [IO.File]::WriteAllBytes(
+            "$env:RUNNER_TEMP\sm_client.p12",
+            [Convert]::FromBase64String($env:SM_CLIENT_CERT_P12_B64))
+          [IO.File]::WriteAllBytes(
+            "$env:RUNNER_TEMP\sm_codesign.pem",
+            [Convert]::FromBase64String($env:SM_CODE_SIGNING_CERT_B64))
+          Write-Host "Wrote client cert and public signing cert to RUNNER_TEMP."
+
+      # Installs DigiCert's client tools, which provide the KSP that signtool
+      # loads. Fetched directly from DigiCert with the API key rather than via a
+      # third-party action, to avoid adding a supply-chain dependency to the
+      # signing path.
+      - name: Install DigiCert KeyLocker client tools
+        if: inputs.backend == 'keylocker'
+        shell: pwsh
+        env:
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_HOST: ${{ vars.SM_HOST }}
+          SM_CLIENT_CERT_FILE: ${{ runner.temp }}\sm_client.p12
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msi = "$env:RUNNER_TEMP\smtools.msi"
+
+          & curl.exe -sSL --retry 3 --retry-delay 5 `
+            -X GET "https://one.digicert.com/signingmanager/api-ui/v1/releases/smtools-windows-x64.msi/download" `
+            -H "x-api-key:$env:SM_API_KEY" -o $msi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $proc = Start-Process msiexec -ArgumentList "/i", $msi, "/quiet", "/qn" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            Write-Host "ERROR: smtools installer exited with $($proc.ExitCode)" -ForegroundColor Red
+            exit $proc.ExitCode
+          }
+
+          $smRoot = "C:\Program Files\DigiCert\DigiCert One Signing Manager Tools"
+          "$smRoot" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+          # Registers the KSP with Windows so signtool can resolve it by name.
+          & "$smRoot\smksp_registrar.exe" list
+          & "$smRoot\smctl.exe" windows certsync
+
+      # ----------------------------------------------------------------------
+      # Sign
+      # ----------------------------------------------------------------------
+      # sign.ps1 does the real work for both backends: walk target\drivers,
+      # sign each signable file, build the CAB with makecab, sign the CAB.
+      # Only the per-file cryptography differs between dryrun and keylocker.
+      - name: Sign drivers and CAB
+        shell: pwsh
+        working-directory: build
+        env:
+          SM_HOST: ${{ vars.SM_HOST }}
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_CLIENT_CERT_FILE: ${{ runner.temp }}\sm_client.p12
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
+          SM_KEYPAIR_ALIAS: ${{ vars.SM_KEYPAIR_ALIAS }}
+          SM_CERT_FILE: ${{ runner.temp }}\sm_codesign.pem
+        run: |
+          powershell -ExecutionPolicy Bypass -File "sign.ps1" -Backend "${{ inputs.backend }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Show what was produced
+        if: always()
+        shell: pwsh
+        run: |
+          Write-Host "=== build\target ==="
+          Get-ChildItem build\target -Recurse -File |
+            Select-Object @{n='Path';e={$_.FullName}}, Length |
+            Format-Table -AutoSize
+          $manifest = "build\target\UNSIGNED-MANIFEST.txt"
+          if (Test-Path $manifest) {
+            Write-Host "=== UNSIGNED-MANIFEST.txt ==="
+            Get-Content $manifest | Write-Host
+          }
+
+      # Cross-check: the signed/recorded .cat files must be exactly the five
+      # that build-installer.ps1 refuses to build without. A mismatch here is
+      # the class of bug this POC exists to catch before signing is live.
+      - name: Cross-check against the installer's required catalogs
+        if: always()
+        shell: pwsh
+        run: |
+          $required = @(
+            "drivers\qcadb.cat"
+            "drivers\qcfilter.cat"
+            "drivers\qcwwan.cat"
+            "drivers\qcwdfserial.cat"
+            "drivers\qdbusb.cat"
+          )
+          $missing = @()
+          foreach ($r in $required) {
+            if (-not (Test-Path (Join-Path "build\target" $r))) { $missing += $r }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Host "WARNING: catalogs expected by build-installer.ps1 are absent:" -ForegroundColor Yellow
+            $missing | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+          } else {
+            Write-Host "All five required catalogs are present." -ForegroundColor Green
+          }
+
+      # if-no-files-found: warn, not error. This step runs under always(), so an
+      # earlier failure would otherwise produce a second, misleading failure here
+      # and bury the real one.
+      - name: Upload signing evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: ev-sign-poc-${{ inputs.backend }}
+          path: |
+            build/target/drivers.cab
+            build/target/makecab.ddf
+            build/target/UNSIGNED-MANIFEST.txt
+          if-no-files-found: warn
+          retention-days: 7
